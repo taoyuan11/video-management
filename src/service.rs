@@ -20,12 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Import(Vec<PathBuf>),
     AddRoots(Vec<PathBuf>),
     RemoveRoot(PathBuf),
-    MigrateRoot { source: PathBuf, parent: PathBuf },
+    MigrateRoot {
+        source: PathBuf,
+        parent: PathBuf,
+    },
     CancelMigration,
     RetryMigration,
     Scan(bool),
@@ -40,17 +43,35 @@ pub enum Command {
     Settings(Settings),
     AppSettings(AppSettings),
     UpdateSettings(UpdateSettings),
+    Network(NetworkSettings),
+    #[serde(skip)]
+    Request(Box<Command>, Sender<Result<(), String>>),
+    #[serde(skip)]
+    TrackedScan(crate::jobs::ScanJob, bool),
+    #[serde(skip)]
+    ReceiveUpload(
+        crate::jobs::ScanJob,
+        Arc<std::sync::Mutex<Option<tempfile::TempPath>>>,
+        PathBuf,
+    ),
+    #[serde(skip)]
+    Read(Sender<Result<Snapshot, String>>),
+    #[serde(skip)]
+    File(i64, Sender<Result<Option<VideoFile>, String>>),
+    #[serde(skip)]
     FlushAndShutdown(Sender<Result<(), String>>),
     Shutdown,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Snapshot(Snapshot),
+    LibraryChanged,
     Settings(Settings),
     AppSettings(AppSettings),
     AppSettingsSaved(Result<AppSettings, String>),
     UpdateSettings(Result<UpdateSettings, String>),
     UpdateSettingsSaved(Result<UpdateSettings, String>),
+    Network(crate::model::NetworkStatus),
     Pending,
     Progress {
         done: usize,
@@ -147,6 +168,7 @@ struct ActiveScan {
     cancel: Arc<AtomicBool>,
     stats: Arc<ScanStats>,
     explicit: Vec<PathBuf>,
+    jobs: Vec<crate::jobs::ScanJob>,
 }
 impl ActiveScan {
     fn finish(&mut self) {
@@ -225,7 +247,8 @@ fn run(
     let mut active: Option<ActiveScan> = None;
     let mut rescan = true;
     let mut full = false;
-    let mut explicit = Vec::new();
+    let mut explicit = db.pending_uploads()?;
+    let mut queued_jobs = Vec::<crate::jobs::ScanJob>::new();
     let mut dirty = false;
     let mut pending = false;
     let mut last_scan = Instant::now();
@@ -264,7 +287,17 @@ fn run(
                     a.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Ok(Command::File(id, reply)) => {
+                let _ = reply.send(db.visible_file(id).map_err(|e| format!("{e:#}")));
+            }
+            Ok(Command::Read(reply)) => {
+                let _ = reply.send(db.snapshot().map_err(|e| format!("{e:#}")));
+            }
             Ok(command) => {
+                let (command, reply) = match command {
+                    Command::Request(command, reply) => (*command, Some(reply)),
+                    command => (command, None),
+                };
                 let retry_migration = matches!(command, Command::RetryMigration);
                 if (migration.is_some() || migration_blocked)
                     && !matches!(
@@ -278,6 +311,10 @@ fn run(
                     )
                 {
                     let reason = "迁移尚未结束，请等待完成或重试清理。";
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(reason.into()));
+                        continue;
+                    }
                     if let Command::Delete(_, targets) = command {
                         let _ = events.send(Event::DeleteFinished(DeleteOutcome {
                             total: targets.len(),
@@ -374,6 +411,22 @@ fn run(
                                 }));
                             }
                         }
+                        Command::ReceiveUpload(mut job, staging, requested) => {
+                            let staging = staging.lock().unwrap().take().context("上传已处理")?;
+                            let saved = db.publish_upload(staging, &requested)?;
+                            explicit.push(saved.clone());
+                            job.set_uploaded_path(saved);
+                            queued_jobs.push(job);
+                            rescan = true;
+                        }
+                        Command::TrackedScan(job, verify) => {
+                            for path in job.paths() {
+                                explicit.push(path.clone());
+                            }
+                            full |= verify;
+                            rescan = true;
+                            queued_jobs.push(job);
+                        }
                         Command::Import(paths) => {
                             for p in paths {
                                 explicit.push(scanner::normalize(&p)?);
@@ -408,6 +461,7 @@ fn run(
                             rescan = false;
                             full = false;
                             explicit.clear();
+                            queued_jobs.clear();
                             change_at = None;
                         }
                         Command::CreateTag(name) => {
@@ -583,12 +637,18 @@ fn run(
                                 .map_err(|e| format!("{e:#}"));
                             let _ = events.send(Event::UpdateSettingsSaved(result));
                         }
-                        Command::FlushAndShutdown(_) => unreachable!(),
+                        Command::FlushAndShutdown(_)
+                        | Command::File(..)
+                        | Command::Read(_)
+                        | Command::Request(_, _) => unreachable!(),
+                        Command::Network(_) => anyhow::bail!("网络设置需由服务宿主处理"),
                         Command::Shutdown => {}
                     }
                     Ok(())
                 })();
-                if let Err(e) = result {
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+                } else if let Err(e) = result {
                     let message = format!("{e:#}");
                     let _ = writeln!(log, "{message}");
                     if retry_migration {
@@ -686,6 +746,9 @@ fn run(
                     a.finish();
                     let cancelled = a.cancel.load(Ordering::Relaxed);
                     let deferred = a.stats.deferred.load(Ordering::Relaxed);
+                    for job in &mut a.jobs {
+                        job.finish(cancelled, &a.stats);
+                    }
                     let status = if cancelled {
                         "扫描已取消".to_string()
                     } else {
@@ -702,8 +765,22 @@ fn run(
                     let _ = events.send(Event::Pending);
                     pending = false;
                 }
-            } else if let Err(e) = apply_scan(event, &mut db, &mut dirty, &mut pending, &mut log) {
-                let _ = events.send(Event::Error(format!("数据库更新失败：{e:#}")));
+            } else {
+                let found = match &event {
+                    ScanEvent::Found(f) if f.explicit => Some(f.path.clone()),
+                    _ => None,
+                };
+                let result = apply_scan(event, &mut db, &mut dirty, &mut pending, &mut log);
+                if let Some(path) = found
+                    && let Some(scan) = &mut active
+                {
+                    for job in &mut scan.jobs {
+                        job.observed(&path, &result);
+                    }
+                }
+                if let Err(e) = result {
+                    let _ = events.send(Event::Error(format!("数据库更新失败：{e:#}")));
+                }
             }
         }
         if active.is_none()
@@ -727,11 +804,15 @@ fn run(
             let join = thread::Builder::new()
                 .name("video-scan".into())
                 .spawn(move || scanner::scan(request, tx, c, s, executor))?;
+            for job in &queued_jobs {
+                job.running(&stats);
+            }
             active = Some(ActiveScan {
                 join: Some(join),
                 cancel,
                 stats,
                 explicit: scan_explicit,
+                jobs: std::mem::take(&mut queued_jobs),
             });
             rescan = false;
             full = false;
@@ -746,6 +827,9 @@ fn run(
         }
         if last_progress.elapsed() >= Duration::from_millis(250) {
             if let Some(a) = &active {
+                for job in &a.jobs {
+                    job.running(&a.stats);
+                }
                 let _ = events.send(Event::Progress {
                     done: a.stats.done.load(Ordering::Relaxed),
                     total: a.stats.total.load(Ordering::Relaxed),

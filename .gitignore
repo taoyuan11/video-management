@@ -1,4 +1,5 @@
 /target
+/.cargo/local.toml
 /.deps
 /dist
 /data

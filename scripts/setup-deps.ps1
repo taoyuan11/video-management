@@ -1,6 +1,7 @@
 param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.28.8')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+& "$PSScriptRoot/configure-cargo.ps1"
 $dependencyRoot = Join-Path $projectRoot '.deps'
 $downloads = Join-Path $dependencyRoot 'downloads'
 # Isolate SDK versions so upgrades cannot retain obsolete DLLs or plugins.

@@ -145,6 +145,84 @@ fn complete_tree_preserves_identity_states_tags_and_overlapping_roots() {
 }
 
 #[test]
+fn migration_validation_accepts_equivalent_windows_root_paths() {
+    for (stored, source) in [
+        (r"C:\videos\", r"C:\videos"),
+        (r"c:/VIDEOS/", r"C:\videos"),
+        (r"\\?\C:\videos\", r"C:\videos"),
+        (r"C:\videos", r"\\?\C:\VIDEOS"),
+        (r"\\server\share\videos\", r"\\server\share\videos"),
+        (r"\\?\UNC\server\share\videos\", r"\\SERVER\SHARE\videos"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp.path().join("db")).unwrap();
+        let source = Path::new(source);
+        let destination = Path::new(r"D:\archive\videos");
+        db.add_root(Path::new(stored)).unwrap();
+        db.validate_migration(source, destination)
+            .unwrap_or_else(|error| panic!("{stored} -> {}: {error:#}", source.display()));
+        for different in [source.join("child"), source.with_file_name("videos-old")] {
+            assert!(
+                db.validate_migration(&different, destination)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("原文件夹已停止监控")
+            );
+        }
+        db.remove_root(Path::new(stored)).unwrap();
+        db.add_root(&source.join("child")).unwrap();
+        assert!(
+            db.validate_migration(source, destination)
+                .unwrap_err()
+                .to_string()
+                .contains("原文件夹已停止监控")
+        );
+    }
+}
+
+#[test]
+fn migrated_roots_can_be_migrated_again_with_both_move_strategies() {
+    for copy in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&temp.path().join("db")).unwrap();
+        let mut source = temp.path().join("videos");
+        let path = sample(&source, "nested/one.mp4", b"managed");
+        let id = observe(&mut db, &path);
+        db.assign(&[id], TagAssignment::Keep, true).unwrap();
+        db.add_root(&source).unwrap();
+        db.add_root(&source.join("nested")).unwrap();
+        let original = db.files().unwrap().remove(0);
+        for folder in ["first", "second"] {
+            let parent = temp.path().join(folder);
+            fs::create_dir(&parent).unwrap();
+            let (normalized, target) = migration::destination(&source, &parent, &[]).unwrap();
+            // Exercise the service preflight as well as the post-move database commit.
+            db.validate_migration(&normalized, &target).unwrap();
+            let outcome = run(&mut db, &normalized, &parent, copy);
+            assert!(!outcome.retry, "{}", outcome.message);
+            assert!(!source.exists(), "{}", outcome.message);
+            assert_eq!(fs::read(target.join("nested/one.mp4")).unwrap(), b"managed");
+            let file = db.files().unwrap().remove(0);
+            assert_eq!(file.id, original.id);
+            assert_eq!(file.video_id, original.video_id);
+            assert_eq!(file.state, original.state);
+            assert_eq!(file.path, target.join("nested/one.mp4"));
+            assert_eq!(
+                db.snapshot().unwrap().roots,
+                [target.clone(), target.join("nested")]
+            );
+            assert!(db.migration_journal().unwrap().is_none());
+            source = target;
+        }
+        // Compare the stored spelling, since Path equality ignores trailing separators.
+        assert_eq!(
+            db.snapshot().unwrap().roots[0].as_os_str(),
+            source.as_os_str()
+        );
+    }
+}
+
+#[test]
 fn invalid_destinations_and_database_collisions_preserve_files() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("videos");
@@ -383,7 +461,9 @@ fn service_moves_paths_resumes_watching_and_joins_on_shutdown() {
     fs::create_dir(&data).unwrap();
     let path = sample(&source, "one.mp4", b"managed");
     let mut db = Database::open(&data.join("library.sqlite3")).unwrap();
-    db.add_root(&source).unwrap();
+    // Earlier migrations stored a trailing separator on the root (destination.join("")),
+    // while migration preflight canonicalizes it away. Existing libraries must still work.
+    db.add_root(&source.join("")).unwrap();
     let id = observe(&mut db, &path);
     db.assign(&[id], TagAssignment::Keep, true).unwrap();
     drop(db);
@@ -475,6 +555,160 @@ fn native_copy_preserves_named_data_streams() {
         fs::read(parent.join("videos/one.mp4:Zone.Identifier")).unwrap(),
         b"[ZoneTransfer]\r\nZoneId=3"
     );
+}
+
+#[test]
+fn copy_and_recovery_verify_many_named_streams() {
+    let source_parent = tempfile::tempdir().unwrap();
+    for commit in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = source_parent
+            .path()
+            .join(if commit { "committed" } else { "rollback" });
+        let parent = temp.path().join("target");
+        let path = sample(&source, "one.mp4", &[17; 65536]);
+        let source = scanner::normalize(&source).unwrap();
+        // More than 1 KiB of FILE_STREAM_INFO data exercises native buffer growth.
+        for index in 0..32 {
+            fs::write(
+                source.join(format!("one.mp4:备注-{index:02}")),
+                [index as u8; 16],
+            )
+            .unwrap();
+        }
+        fs::create_dir(&parent).unwrap();
+        let mut db = Database::open(&temp.path().join("db")).unwrap();
+        db.add_root(&source).unwrap();
+        observe(&mut db, &path);
+        let target = parent.join(source.file_name().unwrap());
+        let outcome = drive(
+            &mut db,
+            Worker::start(source.clone(), parent.clone(), vec![], true).unwrap(),
+            |request, _| {
+                if let Request::Commit(_, reply) = request {
+                    if commit {
+                        sample(&source, "keep.txt", b"new source content");
+                    } else {
+                        fs::write(target.join("one.mp4:备注-00"), b"external stream edit").unwrap();
+                        reply.send(Err("injected commit failure".into())).unwrap();
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+        assert!(outcome.retry, "{}", outcome.message);
+        assert_eq!(db.migration_journal().unwrap().unwrap().committed, commit);
+        if commit {
+            assert_eq!(
+                fs::read(source.join("keep.txt")).unwrap(),
+                b"new source content"
+            );
+            fs::rename(source.join("keep.txt"), temp.path().join("retained.txt")).unwrap();
+        } else {
+            assert_eq!(fs::read(source.join("one.mp4")).unwrap(), [17; 65536]);
+            assert_eq!(
+                fs::read(target.join("one.mp4:备注-00")).unwrap(),
+                b"external stream edit"
+            );
+            fs::write(target.join("one.mp4:备注-00"), [0; 16]).unwrap();
+        }
+        let outcome = drive(&mut db, Worker::recover().unwrap(), |_, _| false);
+        assert!(!outcome.retry, "{}", outcome.message);
+        assert!(db.migration_journal().unwrap().is_none());
+        assert_eq!(source.exists(), !commit);
+        assert_eq!(target.exists(), commit);
+        let retained = if commit { target } else { source };
+        assert_eq!(
+            db.snapshot().unwrap().roots,
+            std::slice::from_ref(&retained)
+        );
+        assert_eq!(fs::read(retained.join("one.mp4")).unwrap(), [17; 65536]);
+        for index in 0..32 {
+            assert_eq!(
+                fs::read(retained.join(format!("one.mp4:备注-{index:02}"))).unwrap(),
+                [index as u8; 16]
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_and_recovery_from_an_optional_network_source() {
+    // Set this to a writable share to exercise real SMB -> local copying. Only the
+    // newly created temporary directory is used; no existing share contents are scanned.
+    let source_parent = match std::env::var_os("VIDEO_MANAGER_TEST_MIGRATION_SOURCE_DIR") {
+        Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    for scenario in 0..4 {
+        let temp = tempfile::tempdir().unwrap();
+        let source = source_parent.path().join(format!("videos-{scenario}"));
+        let path = sample(&source, "one.mp4", &[17; 65536]);
+        let source = scanner::normalize(&source).unwrap();
+        let parent = temp.path().join("target");
+        fs::create_dir(&parent).unwrap();
+        let target = parent.join(source.file_name().unwrap());
+        let mut db = Database::open(&temp.path().join("db")).unwrap();
+        db.add_root(&source).unwrap();
+        observe(&mut db, &path);
+        let outcome = drive(
+            &mut db,
+            Worker::start(source.clone(), parent.clone(), vec![], true).unwrap(),
+            |request, worker| {
+                if scenario == 1
+                    && matches!(request, Request::Progress(p) if p.stage == "正在校验副本…")
+                {
+                    // The native copy exists, but its hash is not checkpointed yet.
+                    worker.cancel();
+                }
+                if let Request::Commit(_, reply) = request {
+                    if scenario == 2 {
+                        sample(&source, "keep.txt", b"new source content");
+                    } else if scenario == 3 {
+                        fs::write(target.join("one.mp4"), b"external edit").unwrap();
+                        reply.send(Err("injected commit failure".into())).unwrap();
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+        assert_eq!(outcome.retry, scenario >= 2, "{}", outcome.message);
+        if scenario >= 2 {
+            assert_eq!(
+                db.migration_journal().unwrap().unwrap().committed,
+                scenario == 2
+            );
+            if scenario == 2 {
+                assert_eq!(
+                    fs::read(source.join("keep.txt")).unwrap(),
+                    b"new source content"
+                );
+                fs::rename(
+                    source.join("keep.txt"),
+                    source_parent.path().join("retained.txt"),
+                )
+                .unwrap();
+            } else {
+                assert_eq!(fs::read(source.join("one.mp4")).unwrap(), [17; 65536]);
+                assert_eq!(fs::read(target.join("one.mp4")).unwrap(), b"external edit");
+                fs::write(target.join("one.mp4"), [17; 65536]).unwrap();
+            }
+            let outcome = drive(&mut db, Worker::recover().unwrap(), |_, _| false);
+            assert!(!outcome.retry, "{}", outcome.message);
+        }
+        let committed = scenario == 0 || scenario == 2;
+        assert!(db.migration_journal().unwrap().is_none());
+        assert_eq!(source.exists(), !committed, "{}", outcome.message);
+        assert_eq!(target.exists(), committed, "{}", outcome.message);
+        let retained = if committed { target } else { source };
+        assert_eq!(
+            db.snapshot().unwrap().roots,
+            std::slice::from_ref(&retained)
+        );
+        assert_eq!(fs::read(retained.join("one.mp4")).unwrap(), [17; 65536]);
+    }
 }
 
 #[test]

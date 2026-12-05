@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+& "$PSScriptRoot/configure-cargo.ps1"
 $rootFile = Join-Path $projectRoot '.deps/gstreamer-root.txt'
 if (!(Test-Path -LiteralPath $rootFile)) { throw 'Run scripts/setup-deps.ps1 first.' }
 $gstRoot = (Get-Content -LiteralPath $rootFile -Raw).Trim()

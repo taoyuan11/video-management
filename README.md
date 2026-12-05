@@ -31,6 +31,12 @@
 
 应用标志“叠帧”统一用于侧栏、标题栏、任务栏与可执行文件，所有图标嵌入 EXE，无需外置文件。矢量原稿、多尺寸 ICO 与导出说明见 [assets/branding/README.md](assets/branding/README.md)。
 
+## 本机与局域网接口
+
+Android 手机可使用本仓库的[帧库 Android 客户端](android/README.md)连接电脑资料库，浏览播放、上传视频和管理标签。
+
+帧库启动时会自动运行独立的资料库服务。其他程序可通过 HTTP 查询视频、管理标签、上传文件和分段播放。打开「设置 → 应用接口」复制本机地址；首次默认只监听本机。在此启用局域网访问、选择网卡并保存后，其他设备即可通过所选端口访问。局域网采用明文 HTTP，连接设备拥有日常读写权限。退出帧库会关闭服务。接入方法见 [中文 API 文档和示例](api/README.md) 与 [OpenAPI 定义](api/openapi.json)。
+
 ## 使用便携版
 
 解压 `FrameLibrary-<版本>-windows-x64.zip` 到可写目录，运行 `video-management.exe`。请保留同目录的更新器、`release.json`、DLL、`lib`、`libexec`、`share` 等文件。无需安装 GStreamer 或修改系统 PATH。
@@ -96,7 +102,7 @@
 
 ## 开发与构建
 
-需要 Windows 11 x64、Rust stable（支持 edition 2024，使用 `x86_64-pc-windows-msvc` 工具链）、MSVC C++ Build Tools 和 PowerShell 7。GStreamer 固定为 1.28.8，Rust 绑定为 0.25；本地 `iced_video_player 0.6` 补丁同步使用新版绑定及 GLib 0.22。SQLite 随 Rust 程序编译。
+需要 Windows 11 x64、Rust stable（Cargo 1.94 或更新版本，支持 edition 2024，使用 `x86_64-pc-windows-msvc` 工具链）、MSVC C++ Build Tools 和 PowerShell 7。GStreamer 固定为 1.28.8，Rust 绑定为 0.25；本地 `iced_video_player 0.6` 补丁同步使用新版绑定及 GLib 0.22。SQLite 随 Rust 程序编译。
 
 ```powershell
 ./scripts/setup-deps.ps1
@@ -107,11 +113,17 @@
 
 依赖准备完成后，`./scripts/build.ps1` 也支持在 Windows 11 自带的 Windows PowerShell 5.1 中执行，无需切换终端；首次下载依赖仍需 PowerShell 7。
 
+依赖准备和 `scripts/env.ps1` 会调用 `scripts/configure-cargo.ps1`，生成不纳入版本控制的 `.cargo/local.toml`，由 Cargo 的 [`include`](https://doc.rust-lang.org/cargo/reference/config.html#include) 加载。编译缓存和最终 EXE 均保存到本机 Cargo 主目录下的 `build/video-management/<项目路径哈希>`（默认主目录为 `%USERPROFILE%\.cargo`），避免 NAS 网络盘上中间文件写入、EXE 覆盖复制及清理失败。开发版位于该目录的 `debug/video-management.exe`，发布版位于 `release`；打包脚本通过 `cargo metadata` 查找实际产物目录，便携包仍输出到项目的 `dist`。
+
+已有工作区先执行一次 `. ./scripts/env.ps1` 或 `./scripts/run.ps1`，之后新终端和 RustRover 中直接执行的 `cargo build`、`cargo run`、`cargo clean` 均使用本机产物目录。移动工作区或更换 `CARGO_HOME` 后重新执行环境脚本；`CARGO_HOME` 和自定义的 `CARGO_BUILD_BUILD_DIR`、`CARGO_TARGET_DIR` 应指向本机可写目录。`cargo clean` 清理当前本机缓存和产物，旧 NAS `target` 不再作为构建输出。
+
+Cargo 的开发进程环境配置继续使用项目原有的 `target/debug/data` 保存资料库，覆盖终端和 **FrameLibrary** 启动，已有 `VIDEO_MANAGER_DATA_DIR` 设置优先，避免 EXE 移动后改用空资料库；该数据目录不随新的 `cargo clean` 清理。`./scripts/run.ps1 --version` 可进行不打开窗口的启动检查。
+
 ### 在 RustRover 中运行
 
 首次运行先执行 `./scripts/setup-deps.ps1`，然后在 RustRover 中打开项目根目录并等待 Cargo 加载完成。在右上角运行配置中选择项目自带的 **FrameLibrary**，点击运行或调试。如果新配置尚未显示，重新打开项目。
 
-`.cargo/config.toml` 使用项目相对路径为 Cargo 提供 GStreamer SDK 和 `pkg-config`，因此 IDE 的构建与代码检查无需提前执行环境脚本。**FrameLibrary** 运行配置还会将播放组件的 `bin` 目录加入当前进程的 PATH，供 Windows 加载 DLL；不会修改系统环境变量。自动生成的 `Run video-management` 配置没有这项运行环境，请使用 **FrameLibrary**。`frame-library-updater` 是内部更新器，不是主程序入口。
+完成上述本机产物目录初始化后，`.cargo/config.toml` 使用项目相对路径为 Cargo 提供 GStreamer SDK、`pkg-config` 和开发资料库路径，因此 IDE 的后续构建与代码检查无需提前执行环境脚本。**FrameLibrary** 运行配置还会将播放组件的 `bin` 目录加入当前进程的 PATH，供 Windows 加载 DLL；不会修改系统环境变量。自动生成的 `Run video-management` 配置没有这项运行环境，请使用 **FrameLibrary**。`frame-library-updater` 是内部更新器，不是主程序入口。
 
 终端启动仍使用 `./scripts/run.ps1`，或先执行 `. ./scripts/env.ps1` 再执行 `cargo run --locked`。只配置 `pkg-config` 能解决编译问题，但运行和完整测试仍需要播放 DLL 所在目录加入 PATH。
 
@@ -131,6 +143,8 @@ cargo test --locked
 
 清理后，构建脚本构建不依赖 GUI/播放组件的更新器，校对两个 EXE 的 `--version`，从干净暂存目录包含播放 DLL、插件、许可证和包内文件清单，最后发布更新清单；包中不含用户 `data`。
 
+编译完成后会继续显示版本检查、播放运行库与许可证复制、文件哈希、ZIP 压缩和成品复制等阶段。暂存、校验和压缩都在本机 Cargo 产物目录内完成，最后使用普通文件流复制到 `dist`，避开 NAS 上可能停住的 `robocopy`；复制仅包含普通文件内容，保留目录结构及空目录。较长的工具调用每 5 秒报告等待状态，目录复制限制为 180 秒，失败会显示具体文件和错误；成功或失败后都会清理本轮本机暂存目录。已有 release 产物时可运行 `./scripts/build.ps1 -SkipBuild` 直接重新打包。`./scripts/test-packaging.ps1` 检查工具输出管道、超时回收、复制失败及文件排除规则。
+
 发布包使用 `scripts/package-runtime.ps1` 中的本地播放插件清单，并通过 MSVC `dumpbin` 递归收集普通及延迟导入的 DLL；缺少插件或无法解析依赖时打包失败。保留常用容器、软件解码、Windows 硬件解码、音频输出和字幕组件，移除网络推流、采集、独立编码插件与 SDK 元数据。保留 GStreamer 许可证和字幕字体配置；不裁剪内置思源黑体。Rust 图像库只启用 PNG，保留 iced 的 GPU 和软件渲染回退。
 
 `Cargo.toml` 的 release 配置使用 `opt-level = "s"`、完整 LTO、单代码生成单元及符号剥离，关闭调试信息和增量编译，进一步缩小主程序和更新器；代价是发布构建较慢。SHA-256 依赖单独保持 `opt-level = 3`，优先保证完整文件校验的吞吐量。保留 `panic = "unwind"`，使后台任务和封面生成的 `catch_unwind` 异常恢复继续有效；开发构建配置不变。
@@ -143,7 +157,7 @@ cargo test --locked
 ./scripts/test-package.ps1 -Bundle ./dist/FrameLibrary-0.1.7-windows-x64
 ```
 
-脚本生成临时视频样本，只从发布包加载运行库、插件和独立注册表，验证播放、暂停、跳转、音量、封面提取及文件释放；不会打开或操作桌面界面。升级 GStreamer 或调整插件清单后应重新执行。
+脚本生成临时视频样本，只从发布包加载运行库、插件和独立注册表，验证播放、暂停、跳转、音量、封面提取及文件释放；不会打开或操作桌面界面。升级 GStreamer 或调整插件清单后应重新执行。加上 `-CheckApi` 可用 Python 3 同时验证便携后端的上传、封面、分段读取和独立播放器的 HTTP 解码。使用 `python -B scripts/verify-catalog.py <旧版数据库路径>` 可对版本 4 资料库制作一致性副本，并通过 HTTP 核对视频、标签、路径和设置。
 
 发布新版本时先修改 Cargo 版本并运行构建，将生成的 ZIP 与对应 `.update.json` 放入用户配置的更新文件夹即可。不要只放 EXE 或只改 ZIP 文件名。发布清单包含 `product`、`version`、`platform`、`archive`、`size`、`sha256`；ZIP 内 `release.json` 包含产品、版本、平台和每个受管理文件的相对路径、大小、SHA-256。
 

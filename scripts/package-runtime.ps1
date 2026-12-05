@@ -1,6 +1,8 @@
 # Local-file playback profile for the pinned GStreamer 1.28.8 MSVC x64 SDK.
 # Keep this list explicit: plugin discovery loads DLLs dynamically, so PE imports
 # alone cannot discover the demuxers, decoders and Windows audio/video backends.
+. "$PSScriptRoot/package-process.ps1"
+
 function Get-PlaybackPlugins {
     @(
         'coreelements', 'app', 'playback', 'typefindfunctions',
@@ -20,9 +22,9 @@ function Get-PlaybackPlugins {
 function Get-PeImports([string]$Path, [string]$Dumpbin) {
     # dumpbin includes both ordinary and delay-loaded imports. It is part of the
     # same x64 MSVC toolchain already required to build the application.
-    $output = & $Dumpbin /nologo /dependents $Path 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Cannot inspect native dependencies: $Path`n$output" }
-    foreach ($line in $output) {
+    $result = Invoke-PackageTool -FilePath $Dumpbin -ToolArguments @('/nologo', '/dependents', $Path) `
+        -Operation "Inspect dependencies: $([IO.Path]::GetFileName($Path))" -TimeoutSeconds 30
+    foreach ($line in ($result.Stdout -split '\r?\n')) {
         if ("$line" -match '^\s+([\w.+-]+\.dll)\s*$') { $Matches[1] }
     }
 }
@@ -42,6 +44,7 @@ function Copy-PlaybackRuntime([string]$GStreamerRoot, [string]$Bundle, [string]$
     $scannerDir = Join-Path $Bundle 'libexec/gstreamer-1.0'
     New-Item -ItemType Directory -Force -Path $pluginDir,$scannerDir | Out-Null
     $queue = [Collections.Generic.Queue[string]]::new()
+    Write-Host 'Copying playback plugins...'
     foreach ($program in @('video-management.exe', 'frame-library-updater.exe')) {
         $queue.Enqueue((Join-Path $Bundle $program))
     }
@@ -65,9 +68,11 @@ function Copy-PlaybackRuntime([string]$GStreamerRoot, [string]$Bundle, [string]$
         }
     }
     $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    Write-Host 'Resolving native DLL dependencies...'
     while ($queue.Count -gt 0) {
         $binary = $queue.Dequeue()
         if (!$visited.Add($binary)) { continue }
+        if ($visited.Count % 20 -eq 0) { Write-Host "  Inspected $($visited.Count) native binaries..." }
         foreach ($name in Get-PeImports $binary $dumpbin) {
             $destination = Join-Path $Bundle $name
             if (Test-Path -LiteralPath $destination -PathType Leaf) { continue }
@@ -90,9 +95,9 @@ function Copy-PlaybackRuntime([string]$GStreamerRoot, [string]$Bundle, [string]$
         $source = Join-Path $GStreamerRoot $directory
         if (Test-Path -LiteralPath $source) {
             $destination = Join-Path $Bundle $directory
-            New-Item -ItemType Directory -Force -Path $destination | Out-Null
-            & robocopy $source $destination /E /XF *.pdb *.lib *.a *.h /NFL /NDL /NJH /NJS /NP | Out-Null
-            if ($LASTEXITCODE -ge 8) { throw "Runtime copy failed: $directory" }
+            Write-Host "Copying runtime resources: $directory"
+            Copy-PackageDirectory -Source $source -Destination $destination -Operation "Copy runtime resources: $directory" `
+                -ExcludePatterns @('*.pdb', '*.lib', '*.a', '*.h')
         }
     }
     Write-Output "Playback runtime: $(@(Get-PlaybackPlugins).Count) plugins, $(@(Get-ChildItem -LiteralPath $Bundle -Filter '*.dll').Count) DLLs"

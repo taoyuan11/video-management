@@ -13,3 +13,8 @@ pub mod service;
 #[cfg(feature = "gui")]
 pub mod thumbnails;
 pub mod update;
+
+#[cfg(feature = "gui")]
+pub mod backend;
+pub mod jobs;
+pub mod query;

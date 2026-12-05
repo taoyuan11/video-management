@@ -8,10 +8,14 @@ use iced::{
 };
 use iced_video_player::Video;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+#[cfg(not(test))]
+use video_management::backend::Client as Service;
+#[cfg(test)]
+use video_management::service::Service;
 use video_management::{
     model::*,
     scanner::VIDEO_EXTENSIONS,
-    service::{Command, Event, Service},
+    service::{Command, Event},
 };
 mod backdrop;
 mod branding;
@@ -22,6 +26,7 @@ pub(crate) mod fluent;
 mod listing;
 mod migration;
 mod motion;
+mod network;
 mod playback;
 mod player;
 mod resize;
@@ -36,13 +41,7 @@ use fluent::*;
 use listing::{PageSize, Sort, SortOrder};
 use motion::button;
 use tags::{TagAction, TagPicker};
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Filter {
-    All,
-    Untagged,
-    Duplicates,
-    Missing,
-}
+pub use video_management::query::Filter;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainPage {
     Library,
@@ -89,6 +88,7 @@ pub enum Message {
     WindowOpened(window::Id),
     BackdropReady(window::Id, bool, Result<(), String>),
     ShowSettings,
+    Network(network::Action),
     ShowTagManagement,
     ShowLibrary,
     SettingFocus(usize),
@@ -221,6 +221,7 @@ pub struct App {
     updates: updates::UpdateUi,
     update_notice: Option<String>,
     migration: migration::MigrationUi,
+    network: network::Editor,
 }
 impl App {
     pub fn boot(
@@ -292,6 +293,7 @@ impl App {
                 updates: updates::UpdateUi::default(),
                 update_notice: update_result,
                 migration: migration::MigrationUi::default(),
+                network: network::Editor::default(),
             },
             open.map(Message::WindowOpened),
         )
@@ -454,6 +456,7 @@ impl App {
             return Task::none();
         }
         match message {
+            Message::Network(action) => return self.network_action(action),
             Message::WindowOpened(id) => {
                 let dark = self.dark();
                 return window::run(id, move |window| {
@@ -532,6 +535,7 @@ impl App {
                                 }
                             }
                         }
+                        Event::LibraryChanged => {}
                         Event::Pending => open = true,
                         Event::Progress { done, total, bytes } => {
                             self.progress = Some((done, total, bytes))
@@ -547,6 +551,7 @@ impl App {
                         }
                         Event::DeleteProgress(progress) => self.deletion.progress = Some(progress),
                         Event::DeleteFinished(outcome) => self.deletion.finish(outcome),
+                        Event::Network(status) => self.network.received(status),
                         Event::Settings(s) => self.settings = s,
                         Event::AppSettings(s) => {
                             self.app_settings = s;
@@ -1100,7 +1105,10 @@ impl App {
                 self.dialog = None;
             }
             Message::ShowUpdates => self.dialog = Some((self.main, Dialog::Updates)),
-            Message::SettingFocus(index) => self.setting_focus = index,
+            Message::SettingFocus(index) => {
+                self.reset_network_focus();
+                self.setting_focus = index;
+            }
             Message::NavigationKey(id, key, reverse) => {
                 if matches!(&self.dialog, Some((owner, Dialog::Roots)) if *owner == id) {
                     return self.roots_key(key, reverse);
@@ -1116,7 +1124,7 @@ impl App {
                     return self.tag_management_key(key, reverse);
                 }
                 if id == self.main && self.page == MainPage::Settings && self.dialog.is_none() {
-                    self.settings_key(key);
+                    return self.settings_navigation(key, reverse);
                 } else if self.dialog.is_none() && key == iced::keyboard::key::Named::Tab {
                     let focus = if reverse {
                         widget::operation::focus_previous()
@@ -1373,43 +1381,16 @@ impl App {
     }
     fn filtered(&self, p: bool) -> Vec<&VideoItem> {
         let pane = self.pane(p);
-        let query = pane.search.to_lowercase();
-        let mut list: Vec<_> = self
-            .snapshot
-            .videos
-            .iter()
-            .filter(|v| {
-                let in_view = if p {
-                    v.pending()
-                } else {
-                    v.library
-                        && match self.filter {
-                            Filter::All => true,
-                            Filter::Untagged => v.tag_ids.is_empty(),
-                            Filter::Duplicates => {
-                                v.managed_files()
-                                    .filter(|f| f.availability == Availability::Present)
-                                    .count()
-                                    > 1
-                            }
-                            Filter::Missing => v.missing(),
-                        }
-                        && self.tag_filter.iter().all(|id| v.tag_ids.contains(id))
-                        && !self
-                            .excluded_tag_filter
-                            .iter()
-                            .any(|id| v.tag_ids.contains(id))
-                };
-                in_view
-                    && (query.is_empty()
-                        || v.title.to_lowercase().contains(&query)
-                        || v.files
-                            .iter()
-                            .any(|f| f.path.to_string_lossy().to_lowercase().contains(&query)))
-            })
-            .collect();
-        pane.sort.sort(&mut list, pane.sort_order, p);
-        list
+        video_management::query::VideoQuery {
+            pending: p,
+            filter: self.filter,
+            search: &pane.search,
+            include: &self.tag_filter,
+            exclude: &self.excluded_tag_filter,
+            sort: pane.sort,
+            order: pane.sort_order,
+        }
+        .list(&self.snapshot)
     }
 }
 impl Drop for App {

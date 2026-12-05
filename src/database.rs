@@ -171,18 +171,23 @@ impl Database {
         let mut q = self.conn.prepare(
             "SELECT id,video_id,path,size,modified,state,availability FROM files ORDER BY id",
         )?;
-        Ok(q.query_map([], |r| {
-            Ok(VideoFile {
-                id: r.get(0)?,
-                video_id: r.get(1)?,
-                path: PathBuf::from(r.get::<_, String>(2)?),
-                size: r.get::<_, i64>(3)? as u64,
-                modified: r.get(4)?,
-                state: FileState::parse(&r.get::<_, String>(5)?),
-                availability: Availability::parse(&r.get::<_, String>(6)?),
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+        Ok(q.query_map([], Self::file_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn file_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VideoFile> {
+        Ok(VideoFile {
+            id: r.get(0)?,
+            video_id: r.get(1)?,
+            path: PathBuf::from(r.get::<_, String>(2)?),
+            size: r.get::<_, i64>(3)? as u64,
+            modified: r.get(4)?,
+            state: FileState::parse(&r.get::<_, String>(5)?),
+            availability: Availability::parse(&r.get::<_, String>(6)?),
+        })
+    }
+    pub fn visible_file(&self, id: i64) -> Result<Option<VideoFile>> {
+        Ok(self.conn.query_row("SELECT id,video_id,path,size,modified,state,availability FROM files WHERE id=? AND state!='ignored'",[id],Self::file_row).optional()?)
     }
 
     /// Returns true only when this observation creates a new pending file.
@@ -242,8 +247,63 @@ impl Database {
             ON CONFLICT(path_key) DO UPDATE SET video_id=excluded.video_id,path=excluded.path,size=excluded.size,modified=excluded.modified,state=excluded.state,availability='present'",
             params![video_id,fingerprint.path.to_string_lossy(),key,fingerprint.size as i64,fingerprint.modified,state])?;
         tx.execute("DELETE FROM videos WHERE library=0 AND NOT EXISTS(SELECT 1 FROM files WHERE video_id=videos.id)",[])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key=?",
+            [format!("upload.pending:{key}")],
+        )?;
         tx.commit()?;
         Ok(is_new)
+    }
+
+    /// The receipt bridges the atomic file rename and the scanner's SQLite transaction.
+    pub(crate) fn publish_upload(
+        &self,
+        mut staging: tempfile::TempPath,
+        requested: &Path,
+    ) -> Result<PathBuf> {
+        let parent = requested.parent().context("接收目录无效")?;
+        let stem = requested
+            .file_stem()
+            .context("文件名无效")?
+            .to_string_lossy();
+        let ext = requested
+            .extension()
+            .context("视频扩展名无效")?
+            .to_string_lossy();
+        for index in 0..u64::MAX {
+            let path = if index == 0 {
+                requested.to_owned()
+            } else {
+                parent.join(format!("{stem} ({index}).{ext}"))
+            };
+            if path.try_exists()? {
+                continue;
+            }
+            let key = format!("upload.pending:{}", path_key(&path));
+            self.conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                params![key, path.to_string_lossy()],
+            )?;
+            match staging.persist_noclobber(&path) {
+                Ok(()) => return Ok(path),
+                Err(e) => {
+                    self.conn
+                        .execute("DELETE FROM settings WHERE key=?", [&key])?;
+                    if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(e.error.into());
+                    }
+                    staging = e.path;
+                }
+            }
+        }
+        bail!("无法分配上传文件名")
+    }
+    pub(crate) fn pending_uploads(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .conn
+            .prepare("SELECT value FROM settings WHERE key GLOB 'upload.pending:*'")?
+            .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn availability(&self, path: &Path, availability: Availability) -> Result<()> {
@@ -263,12 +323,14 @@ impl Database {
     }
     pub fn rename_tag(&self, id: i64, name: &str) -> Result<()> {
         validate_tag(name)?;
-        self.conn
+        let changed = self
+            .conn
             .execute(
                 "UPDATE tags SET name=? WHERE id=?",
                 params![name.trim(), id],
             )
             .context("标签名称已存在")?;
+        anyhow::ensure!(changed > 0, "标签已不存在");
         Ok(())
     }
     pub fn delete_tag(&self, id: i64) -> Result<()> {
@@ -412,7 +474,12 @@ impl Database {
         use crate::migration::relative_under;
         let roots = self.snapshot()?.roots;
         anyhow::ensure!(
-            roots.iter().any(|p| path_key(p) == path_key(source)),
+            // Earlier migrations stored destination.join("") for the root. Compare
+            // components so its trailing separator (or a Windows long-path prefix)
+            // still matches the canonical source, including after it has been moved.
+            roots.iter().any(|p| {
+                relative_under(p, source).is_some_and(|relative| relative.as_os_str().is_empty())
+            }),
             "原文件夹已停止监控，请重新选择"
         );
         anyhow::ensure!(
@@ -444,7 +511,11 @@ impl Database {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for root in roots {
             if let Some(relative) = relative_under(&root, &journal.source) {
-                let path = journal.destination.join(relative);
+                let path = if relative.as_os_str().is_empty() {
+                    journal.destination.clone()
+                } else {
+                    journal.destination.join(relative)
+                };
                 tx.execute(
                     "UPDATE roots SET path=?,path_key=? WHERE path_key=?",
                     params![path.to_string_lossy(), path_key(&path), path_key(&root)],

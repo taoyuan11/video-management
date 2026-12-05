@@ -97,6 +97,15 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start(cache: PathBuf, executor: Executor) -> std::io::Result<Self> {
+        Self::with_loader(executor, move |request, cancel| {
+            generate(&cache, request, cancel)
+        })
+    }
+    pub fn with_loader(
+        executor: Executor,
+        loader: impl Fn(&Request, &AtomicBool) -> Outcome + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let loader = Arc::new(loader);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let shared = queue.clone();
         let dispatch = executor.clone();
@@ -142,13 +151,13 @@ impl Worker {
                         id: request.id,
                         cancel: cancel.clone(),
                     };
-                    let (cache, tx) = (cache.clone(), tx.clone());
+                    let (loader, tx) = (loader.clone(), tx.clone());
                     if !dispatch.submit(Lane::Cover, cancel.clone(), move || {
                         let _completion = completion;
                         started.store(true, Ordering::Relaxed);
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                generate(&cache, &request, &cancel)
+                                loader(&request, &cancel)
                             }))
                             .unwrap_or_else(|_| Outcome::Failed("封面生成异常".into()));
                         send_result(&tx, ResultEvent { request, outcome }, &cancel);
@@ -261,7 +270,7 @@ fn source_matches(source: &Source) -> bool {
     })
 }
 
-fn generate(cache: &Path, request: &Request, cancel: &AtomicBool) -> Outcome {
+pub(crate) fn generate(cache: &Path, request: &Request, cancel: &AtomicBool) -> Outcome {
     let deadline = Instant::now() + BUDGET;
     if cancel.load(Ordering::Relaxed) {
         return Outcome::Cancelled;

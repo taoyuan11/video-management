@@ -22,10 +22,10 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo, FindClose,
-    FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FileDispositionInfo, FileStreamInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, PROGRESS_CANCEL, PROGRESS_CONTINUE,
-    SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+    SetFileInformationByHandle,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ pub struct Journal {
     pub committed: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Progress {
     pub stage: String,
     pub path: Option<PathBuf>,
@@ -77,7 +77,7 @@ impl Progress {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outcome {
     pub message: String,
     pub retry: bool,
@@ -314,55 +314,99 @@ unsafe extern "system" fn copy_progress(
 }
 
 fn named_streams(path: &Path) -> Result<Vec<(String, u64)>> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    let path = extended_wide(path);
-    let mut data = WIN32_FIND_STREAM_DATA::default();
-    let handle = unsafe {
-        FindFirstStreamW(
-            path.as_ptr(),
-            FindStreamInfoStandard,
-            (&mut data as *mut WIN32_FIND_STREAM_DATA).cast(),
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        let error = std::io::Error::last_os_error();
-        // Filesystems without named stream support, and directories with no streams.
-        if matches!(error.raw_os_error(), Some(1 | 38 | 50 | 87)) {
-            return Ok(vec![]);
-        }
-        return Err(error.into());
-    }
-    struct Search(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for Search {
-        fn drop(&mut self) {
-            unsafe {
-                FindClose(self.0);
+    // FindFirstStreamW can fail with ERROR_INSUFFICIENT_BUFFER on SMB after CopyFileExW,
+    // even for a file with only the unnamed stream. Query the handle with our own buffer.
+    no_reparse_ancestors(path)?;
+    let result = (|| {
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        query_streams(|buffer| {
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileStreamInfo,
+                    buffer.as_mut_ptr().cast(),
+                    std::mem::size_of_val(buffer) as u32,
+                )
+            } == 0
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
             }
+        })
+    })();
+    result.with_context(|| format!("无法枚举额外数据流：{}", path.display()))
+}
+
+fn query_streams(
+    mut query: impl FnMut(&mut [u64]) -> std::io::Result<()>,
+) -> Result<Vec<(String, u64)>> {
+    // FILE_STREAM_INFO requires 8-byte alignment. Cap growth so a broken provider cannot
+    // cause an unbounded allocation; SMB stream lists themselves are limited to 64 KiB.
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let mut buffer = vec![0u64; 1024 / 8];
+    loop {
+        match query(&mut buffer) {
+            Ok(()) => {
+                // The allocation is initialized and remains borrowed until parsing completes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        buffer.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(buffer.as_slice()),
+                    )
+                };
+                return parse_streams(bytes);
+            }
+            // Filesystems without named stream support, and directories with no streams.
+            Err(error) if matches!(error.raw_os_error(), Some(1 | 38 | 50 | 87)) => {
+                return Ok(vec![]);
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(122 | 234)) => {
+                ensure!(
+                    buffer.len() * 8 < MAX_BYTES,
+                    "额外数据流列表超过 {MAX_BYTES} 字节，无法安全校验：{error}"
+                );
+                buffer.resize(buffer.len() * 2, 0);
+                buffer.fill(0);
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-    let search = Search(handle);
+}
+
+fn parse_streams(mut buffer: &[u8]) -> Result<Vec<(String, u64)>> {
     let mut streams = Vec::new();
     loop {
-        let length = data
-            .cStreamName
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(data.cStreamName.len());
-        let name = String::from_utf16(&data.cStreamName[..length]).context("额外数据流名称无效")?;
+        // FILE_STREAM_INFO has a 24-byte header followed by a byte-counted UTF-16 name.
+        const HEADER: usize = 24;
+        ensure!(buffer.len() >= HEADER, "额外数据流信息不完整");
+        let next = u32::from_le_bytes(buffer[..4].try_into()?) as usize;
+        let length = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
+        let size = i64::from_le_bytes(buffer[8..16].try_into()?);
+        ensure!(
+            length > 0 && length.is_multiple_of(2) && length <= buffer.len() - HEADER && size >= 0,
+            "额外数据流名称或大小无效"
+        );
+        let name = buffer[HEADER..HEADER + length]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        let name = String::from_utf16(&name).context("额外数据流名称无效")?;
         if name != "::$DATA" {
-            streams.push((name, data.StreamSize.max(0) as u64));
+            streams.push((name, size as u64));
         }
-        if unsafe { FindNextStreamW(search.0, (&mut data as *mut WIN32_FIND_STREAM_DATA).cast()) }
-            == 0
-        {
-            let error = std::io::Error::last_os_error();
-            ensure!(
-                error.raw_os_error() == Some(38),
-                "无法枚举额外数据流：{error}"
-            );
+        if next == 0 {
             break;
         }
+        ensure!(
+            next >= HEADER + length && next.is_multiple_of(8) && next < buffer.len(),
+            "额外数据流偏移无效"
+        );
+        buffer = &buffer[next..];
     }
     streams.sort();
     Ok(streams)
@@ -573,11 +617,14 @@ impl Transfer {
                 .open(&target)?;
             journal.entries[index].destination_id = Some(file_identity(&output)?);
             output.sync_all()?;
-            let expected = hash_file(&mut input, Some(&self.cancel))?;
+            let expected = hash_file(&mut input, Some(&self.cancel))
+                .with_context(|| format!("无法校验源文件：{}", source.display()))?;
             done += entry.bytes;
             self.progress("正在校验副本…", Some(&target), done, total, true, true);
             ensure!(
-                hash_file(&mut output, Some(&self.cancel))? == expected,
+                hash_file(&mut output, Some(&self.cancel))
+                    .with_context(|| format!("无法校验副本：{}", target.display()))?
+                    == expected,
                 "副本校验失败：{}",
                 target.display()
             );
@@ -1006,4 +1053,114 @@ fn extended_wide(path: &Path) -> Vec<u16> {
         PathBuf::from(format!(r"\\?\{value}"))
     };
     path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_buffer(streams: &[(&str, i64)]) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        for (index, (name, size)) in streams.iter().enumerate() {
+            let name = name.encode_utf16().collect::<Vec<_>>();
+            let length = (24 + name.len() * 2).next_multiple_of(8);
+            let start = buffer.len();
+            buffer.resize(start + length, 0);
+            let next = if index + 1 == streams.len() {
+                0
+            } else {
+                length as u32
+            };
+            buffer[start..start + 4].copy_from_slice(&next.to_le_bytes());
+            buffer[start + 4..start + 8].copy_from_slice(&(name.len() as u32 * 2).to_le_bytes());
+            buffer[start + 8..start + 16].copy_from_slice(&size.to_le_bytes());
+            for (index, unit) in name.iter().enumerate() {
+                let offset = start + 24 + index * 2;
+                buffer[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn stream_query_grows_for_both_windows_buffer_errors() {
+        let data = stream_buffer(&[
+            ("::$DATA", 42),
+            (":备注:$DATA", 7),
+            (":Zone.Identifier:$DATA", 3),
+        ]);
+        let mut calls = 0;
+        let streams = query_streams(|buffer| {
+            calls += 1;
+            assert_eq!(buffer.len() * 8, 1024 << (calls - 1));
+            assert_eq!(buffer.as_ptr().align_offset(8), 0);
+            if calls <= 2 {
+                buffer.fill(u64::MAX); // Never parse partial results from failed calls.
+                return Err(std::io::Error::from_raw_os_error(if calls == 1 {
+                    122
+                } else {
+                    234
+                }));
+            }
+            assert!(buffer.iter().all(|word| *word == 0));
+            for (word, bytes) in buffer.iter_mut().zip(data.chunks_exact(8)) {
+                *word = u64::from_le_bytes(bytes.try_into().unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(
+            streams,
+            [
+                (":Zone.Identifier:$DATA".into(), 3),
+                (":备注:$DATA".into(), 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_query_preserves_failures_and_bounds_growth() {
+        for code in [1, 38, 50, 87] {
+            assert!(
+                query_streams(|_| Err(std::io::Error::from_raw_os_error(code)))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let error = query_streams(|_| Err(std::io::Error::from_raw_os_error(5))).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5)
+        );
+        let mut calls = 0;
+        let error = query_streams(|_| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(122))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 15);
+        assert!(error.to_string().contains("无法安全校验"));
+    }
+
+    #[test]
+    fn stream_query_rejects_malformed_provider_data() {
+        let valid = stream_buffer(&[(":metadata:$DATA", 1)]);
+        assert!(parse_streams(&valid).is_ok());
+        assert!(parse_streams(&valid[..23]).is_err());
+        for (offset, value) in [(0, 8u32), (0, u32::MAX), (4, 1), (4, u32::MAX)] {
+            let mut buffer = valid.clone();
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(parse_streams(&buffer).is_err());
+        }
+        let mut buffer = valid.clone();
+        buffer[8..16].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(parse_streams(&buffer).is_err());
+        let mut buffer = valid;
+        buffer[24..26].copy_from_slice(&0xd800u16.to_le_bytes());
+        assert!(parse_streams(&buffer).is_err());
+    }
 }

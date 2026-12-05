@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::OnceLock};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     pub id: i64,
     pub name: String,
@@ -30,7 +30,7 @@ impl FileState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Availability {
     Present,
     Missing,
@@ -60,7 +60,7 @@ impl Availability {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoFile {
     pub id: i64,
     pub video_id: i64,
@@ -71,7 +71,7 @@ pub struct VideoFile {
     pub availability: Availability,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoItem {
     pub id: i64,
     pub hash: String,
@@ -106,7 +106,7 @@ impl VideoItem {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub videos: Vec<VideoItem>,
     pub tags: Vec<Tag>,
@@ -122,21 +122,21 @@ pub struct Fingerprint {
     pub explicit: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TagAssignment {
     Keep,
     Add(Vec<i64>),
     Remove(Vec<i64>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteTarget {
     pub file_id: i64,
     pub path: PathBuf,
     pub hash: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeleteStage {
     WaitingForPlayer,
     Queued,
@@ -146,7 +146,7 @@ pub enum DeleteStage {
     Removing,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteProgress {
     pub stage: DeleteStage,
     /// Files processed, including failures; never an estimate of elapsed time.
@@ -155,13 +155,13 @@ pub struct DeleteProgress {
     pub path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteFailure {
     pub path: PathBuf,
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeleteOutcome {
     pub total: usize,
     /// Files actually removed from disk, even if updating their record failed.
@@ -239,4 +239,31 @@ pub fn bytes_label(bytes: u64) -> String {
         n /= 1024.0;
     }
     unreachable!()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    pub enabled: bool,
+    pub address: Option<std::net::Ipv4Addr>,
+    pub port: u16,
+    pub upload_dir: Option<PathBuf>,
+}
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: None,
+            port: 17868,
+            upload_dir: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkStatus {
+    pub settings: NetworkSettings,
+    pub local: String,
+    pub lan: Option<String>,
+    pub interfaces: Vec<std::net::Ipv4Addr>,
+    pub error: Option<String>,
 }

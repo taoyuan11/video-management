@@ -101,7 +101,13 @@ impl App {
             Message::Concurrency,
         )
         .on_open(Message::SettingFocus(0))
-        .style(move |theme, status| setting_style(theme, status, self.setting_focus == 0))
+        .style(move |theme, status| {
+            setting_style(
+                theme,
+                status,
+                self.setting_focus == 0 && !self.network_focused(),
+            )
+        })
         .menu_style(menu)
         .width(180)
         .padding(10);
@@ -115,7 +121,13 @@ impl App {
             Message::Theme,
         )
         .on_open(Message::SettingFocus(1))
-        .style(move |theme, status| setting_style(theme, status, self.setting_focus == 1))
+        .style(move |theme, status| {
+            setting_style(
+                theme,
+                status,
+                self.setting_focus == 1 && !self.network_focused(),
+            )
+        })
         .menu_style(menu)
         .width(180)
         .padding(10);
@@ -186,6 +198,7 @@ impl App {
                 .padding(24)
                 .width(Fill)
                 .style(panel),
+                self.network_view(),
                 text(if self.settings_saving.is_some() {
                     "正在保存设置…"
                 } else if !self.app_settings_loaded {
@@ -207,7 +220,7 @@ impl App {
     }
 }
 
-fn setting_style(
+pub(super) fn setting_style(
     theme: &iced::Theme,
     status: iced::widget::pick_list::Status,
     focused: bool,

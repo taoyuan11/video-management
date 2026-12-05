@@ -13,6 +13,24 @@ fn main() -> iced::Result {
     let executable =
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("video-management.exe"));
     let root = executable.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--serve")
+    {
+        let data = data_dir(&root);
+        let result = configure_runtime(&root, &data)
+            .map_err(anyhow::Error::msg)
+            .and_then(|_| {
+                // A missing decoder must not prevent access to the catalog.
+                let _ = gstreamer::init();
+                video_management::backend::run(data)
+            });
+        if let Err(error) = result {
+            video_management::backend::report_error(&error);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let _installation_lock = loop {
         match video_management::update::installation_lock(&root, false) {
@@ -29,9 +47,7 @@ fn main() -> iced::Result {
         }
     };
     let update_result = video_management::update::startup_result(&root);
-    let data = std::env::var_os("VIDEO_MANAGER_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("data"));
+    let data = data_dir(&root);
     let setup_error = configure_runtime(&root, &data).err();
     let gst_error = if setup_error.is_none() {
         gstreamer::init()
@@ -77,6 +93,12 @@ fn main() -> iced::Result {
     let result = app.run();
     let _ = cleanup.join();
     result
+}
+
+fn data_dir(root: &Path) -> PathBuf {
+    std::env::var_os("VIDEO_MANAGER_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("data"))
 }
 
 fn configure_runtime(root: &Path, data: &Path) -> Result<(), String> {

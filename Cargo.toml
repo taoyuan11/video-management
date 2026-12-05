@@ -1,6 +1,6 @@
 [package]
 name = "video-management"
-version = "0.2.9"
+version = "0.3.0"
 edition = "2024"
 default-run = "video-management"
 
@@ -27,13 +27,19 @@ image = { version = "0.25.10", default-features = false, features = ["png"], opt
 rfd = { version = "0.17.2", optional = true }
 url = { version = "2.5.8", optional = true }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Time", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+axum = { optional = true, version = "0.8", default-features = false, features = ["query", "json", "http1", "tokio"] }
+tokio = { optional = true, version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "fs", "macros"] }
+tokio-util = { optional = true, version = "0.7", features = ["io"] }
+ureq = { optional = true, version = "3", default-features = false, features = ["json"] }
+if-addrs = { version = "0.15", optional = true }
+futures-util = { optional = true, version = "0.3", default-features = false, features = ["std"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
 
 [features]
 default = ["gui"]
-gui = ["dep:iced", "dep:iced_video_player", "dep:iced_wgpu", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:image", "dep:rfd", "dep:url"]
+gui = ["dep:axum", "dep:tokio", "dep:tokio-util", "dep:ureq", "dep:if-addrs", "dep:futures-util", "dep:iced", "dep:iced_video_player", "dep:iced_wgpu", "dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video", "dep:image", "dep:rfd", "dep:url"]
 
 [patch.crates-io]
 iced_wgpu = { path = "vendor/iced_wgpu" }

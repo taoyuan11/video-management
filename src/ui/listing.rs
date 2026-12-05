@@ -5,83 +5,7 @@ use windows_sys::Win32::{
     System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum Sort {
-    #[default]
-    Recent,
-    Name,
-    Size,
-    Duration,
-    Modified,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum SortOrder {
-    Ascending,
-    #[default]
-    Descending,
-}
-
-impl SortOrder {
-    pub fn reverse(self) -> Self {
-        match self {
-            Self::Ascending => Self::Descending,
-            Self::Descending => Self::Ascending,
-        }
-    }
-}
-
-impl Sort {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Recent => "最近导入",
-            Self::Name => "名称",
-            Self::Size => "大小",
-            Self::Duration => "时长",
-            Self::Modified => "修改时间",
-        }
-    }
-
-    fn default_order(self) -> SortOrder {
-        if self == Self::Name {
-            SortOrder::Ascending
-        } else {
-            SortOrder::Descending
-        }
-    }
-
-    pub fn sort(self, videos: &mut [&VideoItem], order: SortOrder, pending: bool) {
-        // The ID tie-breaker keeps page membership stable when primary keys match.
-        match self {
-            Self::Recent => videos.sort_by_key(|v| (v.created_at, v.id)),
-            Self::Name => videos.sort_by_cached_key(|v| (v.title.to_lowercase(), v.id)),
-            Self::Size => videos.sort_by_key(|v| (v.size(), v.id)),
-            Self::Duration => {
-                // Keep unknown durations last in either direction, and compare
-                // actual milliseconds rather than the rounded display string.
-                videos.sort_by(|a, b| match (a.duration_ms, b.duration_ms) {
-                    (Some(a_ms), Some(b_ms)) => {
-                        let cmp = (a_ms, a.id).cmp(&(b_ms, b.id));
-                        if order == SortOrder::Descending {
-                            cmp.reverse()
-                        } else {
-                            cmp
-                        }
-                    }
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.id.cmp(&b.id),
-                });
-                return;
-            }
-            Self::Modified => videos.sort_by_key(|v| (modified(v, pending), v.id)),
-        }
-        if order == SortOrder::Descending {
-            videos.reverse();
-        }
-    }
-}
-
+pub use video_management::query::{Sort, SortOrder, modified};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum PageSize {
     Twenty,
@@ -224,22 +148,6 @@ pub fn scroll_id(pending: bool) -> &'static str {
 
 pub fn scroll_to_top(pending: bool) -> Task<Message> {
     widget::operation::snap_to(scroll_id(pending), scrollable::RelativeOffset::START)
-}
-
-pub fn modified(video: &VideoItem, pending: bool) -> Option<i64> {
-    let state = if pending {
-        FileState::Pending
-    } else {
-        FileState::Managed
-    };
-    // Copies can have different timestamps. Use the newest relevant copy, including
-    // its last known value when offline; ignored copies must not affect the list.
-    video
-        .files
-        .iter()
-        .filter(|file| file.state == state && file.modified > 0)
-        .map(|file| file.modified)
-        .max()
 }
 
 pub fn duration_label(millis: Option<u64>) -> String {

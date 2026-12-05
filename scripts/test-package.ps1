@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Bundle, [switch]$SkipBuild)
+param([Parameter(Mandatory=$true)][string]$Bundle, [switch]$SkipBuild, [switch]$CheckApi)
 . "$PSScriptRoot/env.ps1"
 $Bundle = (Resolve-Path -LiteralPath $Bundle).Path
 if (!(Test-Path -LiteralPath (Join-Path $Bundle 'release.json'))) { throw 'Expected a built portable package.' }
@@ -11,7 +11,9 @@ try {
         cargo build --release --locked --example player_smoke
         if ($LASTEXITCODE -ne 0) { throw 'Cannot build headless playback test.' }
     }
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'target/release/examples/player_smoke.exe') -Destination $probe
+    $cargoPaths = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the playback test directory.' }
+    Copy-Item -LiteralPath (Join-Path $cargoPaths.target_directory 'release/examples/player_smoke.exe') -Destination $probe
     # Encoding helpers only run from the SDK to create disposable fixtures;
     # none of these encoders or test sources is needed in the portable package.
     $formats = [ordered]@{
@@ -60,6 +62,10 @@ try {
             }
             $process.Dispose()
         }
+    }
+    if ($CheckApi) {
+        python -B "$PSScriptRoot/test-api-package.py" $Bundle (Join-Path $qa "h264.mp4") (Join-Path $gstRoot "bin")
+        if ($LASTEXITCODE -ne 0) { throw "Packaged backend API verification failed." }
     }
     Write-Output "Portable playback and covers passed for $($formats.Count) generated formats. Fixtures: $qa"
 } finally {

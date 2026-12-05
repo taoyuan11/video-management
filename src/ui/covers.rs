@@ -74,7 +74,7 @@ impl Covers {
 
     fn sync(
         &mut self,
-        cache: PathBuf,
+        endpoint: String,
         desired: Vec<(String, Vec<Source>)>,
         live: &HashSet<String>,
         executor: Option<video_management::processing::Executor>,
@@ -149,7 +149,9 @@ impl Covers {
             && !self.start_failed
             && let Some(executor) = executor
         {
-            match Worker::start(cache, executor) {
+            match Worker::with_loader(executor, move |request, _| {
+                video_management::backend::fetch_cover(&endpoint, &request.hash)
+            }) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(_) => {
                     self.start_failed = true;
@@ -211,7 +213,11 @@ impl App {
             .map(|v| v.hash.clone())
             .collect();
         self.covers.sync(
-            self.data.join("cache/thumbnails"),
+            self.network
+                .status
+                .as_ref()
+                .map(|s| s.local.clone())
+                .unwrap_or_default(),
             desired,
             &live,
             self.service
@@ -250,10 +256,10 @@ mod tests {
             });
         }
         let all: Vec<_> = live.iter().map(|hash| (hash.clone(), vec![])).collect();
-        covers.sync(PathBuf::new(), all, &live, None);
+        covers.sync(String::new(), all, &live, None);
         assert_eq!(covers.entries.len(), 60, "visible images must remain ready");
         let visible = live.iter().next().unwrap().clone();
-        covers.sync(PathBuf::new(), vec![(visible.clone(), vec![])], &live, None);
+        covers.sync(String::new(), vec![(visible.clone(), vec![])], &live, None);
         assert!(matches!(covers.state(&visible), Some(State::Ready(_))));
         assert!(
             covers
@@ -316,21 +322,21 @@ mod tests {
             .map(|i| format!("{i:064x}"))
             .collect::<HashSet<_>>();
         for hash in &live {
-            covers.sync(PathBuf::new(), vec![(hash.clone(), vec![])], &live, None);
+            covers.sync(String::new(), vec![(hash.clone(), vec![])], &live, None);
         }
         assert_eq!(covers.entries.len(), MEMORY_LIMIT);
         let hash = "a".repeat(64);
         let live = HashSet::from([hash.clone()]);
         covers.failed.insert(hash.clone(), vec![]);
         covers.start_failed = false;
-        covers.sync(PathBuf::new(), vec![(hash.clone(), vec![])], &live, None);
+        covers.sync(String::new(), vec![(hash.clone(), vec![])], &live, None);
         assert!(matches!(covers.state(&hash), Some(State::Unavailable)));
         assert!(covers.worker.is_none());
         // A source change replaces the failure entry with a new request generation.
         let previous = covers.entries[&hash].request.id;
         covers.start_failed = true;
         covers.sync(
-            PathBuf::new(),
+            String::new(),
             vec![(
                 hash.clone(),
                 vec![Source {
